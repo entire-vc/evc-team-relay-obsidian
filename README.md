@@ -72,6 +72,39 @@ As a fallback, [BRAT](https://github.com/TfTHacker/obsidian42-brat) can install 
 
 ---
 
+## MCP
+
+Connect AI agents to Team Relay with the [Team Relay MCP server](https://github.com/entire-vc/evc-team-relay-mcp), available on [PyPI](https://pypi.org/project/evc-team-relay-mcp/). Create an Agent Key in the plugin settings under **Agent Keys**, then configure your MCP client to run:
+
+```bash
+uvx evc-team-relay-mcp
+```
+
+In your MCP client's environment, set `RELAY_CP_URL` to your Team Relay control plane URL and `RELAY_AGENT_KEY` to the Agent Key you created.
+
+See the [AI agent integration guide](https://github.com/entire-vc/evc-team-relay/blob/main/docs/ai-agent-integration.md) for client configuration and the [Agent Keys guide](https://github.com/entire-vc/evc-team-relay/blob/main/docs/agent-keys.md) for key setup and permissions.
+
+## Integrations
+
+Use these public plugins and integrations with the [Team Relay server](https://github.com/entire-vc/evc-team-relay):
+
+- **Team Relay Sync (Obsidian)** — the official plugin in the [Obsidian community plugin directory](https://community.obsidian.md/plugins/team-relay-sync). See [Install](#install) above for setup instructions.
+- **BB plugin (`bb-plugin-team-relay`)** — work with shared Team Relay vaults in BB threads and through the `bb relay` CLI. [Repository](https://github.com/entire-vc/bb-plugin-team-relay). Install with:
+
+  ```bash
+  bb plugin install git:https://github.com/entire-vc/bb-plugin-team-relay.git@v0.1.0
+  ```
+
+- **OpenClaw skill (`evc-team-relay-openclaw-skill`)** — a Bash REST integration for OpenClaw agents, available on [ClawHub](https://clawhub.ai/venturecrew/evc-team-relay) and [GitHub](https://github.com/entire-vc/evc-team-relay-openclaw-skill). Install with:
+
+  ```bash
+  openclaw skills install @venturecrew/evc-team-relay
+  ```
+
+  If your client supports MCP, prefer the [MCP server](#mcp).
+
+---
+
 ## Who Is This For?
 
 ### Small Teams (5-20 people)
