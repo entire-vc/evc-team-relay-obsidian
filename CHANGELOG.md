@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.39
+- Fixed: Team Relay restores saved sessions at startup and refreshes tokens in the background so slow servers do not delay Obsidian. The plugin waits longer between refresh attempts after temporary failures.
+
 ## 0.1.38
 - Added: when attaching a local folder to a shared folder that already exists on the server, the plugin now compares notes on both sides before syncing and holds the folder until you choose how to resolve any differences (Keep both, Keep server version, Keep local version with confirmation, or Cancel), keeping local backups out of sync and reporting created copies in a single summary notice.
 - Fixed: when a note diverged without a common sync base (for example, after an offline edit while a collaborator edited the same lines), reconciling could mix both versions inside words. The plugin now keeps the full local text as a conflict copy and delivers the server version whole without rewriting the shared document.
