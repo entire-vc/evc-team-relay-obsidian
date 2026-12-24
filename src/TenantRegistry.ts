@@ -142,10 +142,12 @@ function friendlyFetchError(tenantUrl: string, rawMessage: string): string {
 }
 
 function raceTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
-	const timeout = new Promise<never>((_, reject) =>
-		window.setTimeout(() => reject(new Error(`Validation timed out after ${timeoutMs}ms`)), timeoutMs),
-	);
-	return Promise.race([work, timeout]);
+	const timerWindow = activeWindow;
+	let timer: number | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = timerWindow.setTimeout(() => reject(new Error(`Validation timed out after ${timeoutMs}ms`)), timeoutMs);
+	});
+	return Promise.race([work, timeout]).finally(() => timerWindow.clearTimeout(timer));
 }
 
 /**
@@ -160,6 +162,7 @@ export class TenantRegistry {
 	private activeApiUrl?: string;
 	private activeAuthUrl?: string;
 	private publicKey?: CryptoKey;
+	private validationRevision = 0;
 
 	constructor(private settings: SettingsScope<TenantSettings>) {}
 
@@ -249,6 +252,7 @@ export class TenantRegistry {
 	}
 
 	resetValidatedEndpoints(): void {
+		this.validationRevision++;
 		this.activeApiUrl = undefined;
 		this.activeAuthUrl = undefined;
 		this.logger("Cleared validated endpoints, reverted to defaults");
@@ -333,15 +337,15 @@ export class TenantRegistry {
 
 	/**
 	 * Shared core of `applyValidatedEndpoints`/`dryRunValidateTenant`: fetch +
-	 * verify a tenant's license. `commit: true` additionally requires the
+	 * verify a tenant's license. Applying endpoints additionally requires the
 	 * license to assert both apiUrl/authUrl, requires authUrl to match the
 	 * URL we validated against, and — only then — updates the manager's
-	 * active endpoints. `commit: false` (test mode) stops at "is this a
+	 * active endpoints. Test mode stops at "is this a
 	 * validly-signed endpoint-certificate license" without touching state.
 	 */
 	private async runLicenseValidation(
 		tenantUrl: string,
-		commit: boolean,
+		canApply?: () => boolean,
 	): Promise<Outcome<{ licenseInfo?: LicenseSummary }>> {
 		try {
 			this.assertValidUrl(tenantUrl);
@@ -358,13 +362,14 @@ export class TenantRegistry {
 
 			const payload = await this.verifySignedToken(fetched.license);
 
-			if (commit) {
+			if (canApply) {
 				if (!payload.apiUrl || !payload.authUrl) {
 					return fail("License missing required apiUrl or authUrl");
 				}
 				if (payload.authUrl !== tenantUrl) {
 					return fail(`Tenant URL mismatch: expected ${tenantUrl}, license has ${payload.authUrl}`);
 				}
+				if (!canApply()) return fail("Tenant validation was superseded");
 				this.activeApiUrl = payload.apiUrl;
 				this.activeAuthUrl = payload.authUrl;
 				this.logger("Successfully validated enterprise tenant", {
@@ -396,7 +401,13 @@ export class TenantRegistry {
 		}
 
 		try {
-			return await raceTimeout(this.runLicenseValidation(active.tenantUrl, true), timeoutMs);
+			const revision = ++this.validationRevision;
+			const deadline = Date.now() + timeoutMs;
+			return await raceTimeout(this.runLicenseValidation(active.tenantUrl, () => {
+				const current = this.resolveActiveTenant(this.settings.readValue());
+				return this.validationRevision === revision && Date.now() < deadline &&
+					current?.id === active.id && current.tenantUrl === active.tenantUrl;
+			}), timeoutMs);
 		} catch (error: unknown) {
 			const message = messageOf(error);
 			this.logger("Failed to validate tenant:", message);
@@ -406,7 +417,7 @@ export class TenantRegistry {
 
 	async dryRunValidateTenant(tenantUrl: string, timeoutMs = 10000): Promise<Outcome<{ licenseInfo?: LicenseSummary }>> {
 		try {
-			return await raceTimeout(this.runLicenseValidation(tenantUrl, false), timeoutMs);
+			return await raceTimeout(this.runLicenseValidation(tenantUrl), timeoutMs);
 		} catch (error: unknown) {
 			const message = messageOf(error);
 			this.logger("Failed to test validate endpoints:", message);

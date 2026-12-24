@@ -426,6 +426,12 @@ export default class TeamRelayPlugin extends Plugin {
 		if (!activeTenant) {
 			return;
 		}
+		const isCurrentTenant = () => {
+			if (this.authSession?.resolveTenantRegistry() !== endpointManager) return false;
+			const settings = this.tenantEndpointSettings.readValue();
+			return settings.activeTenantId === activeTenant.id &&
+				settings.tenants?.some((tenant) => tenant.id === activeTenant.id && tenant.tenantUrl === activeTenant.tenantUrl);
+		};
 
 		this.logInfo("found a configured enterprise tenant, running startup validation:", {
 			tenantId: activeTenant.id,
@@ -436,6 +442,7 @@ export default class TeamRelayPlugin extends Plugin {
 		try {
 			// Startup validation gets a tighter budget than an interactive check.
 			const result = await endpointManager.applyValidatedEndpoints(5000);
+			if (!isCurrentTenant()) return;
 
 			if (result.success) {
 				await this.recordValidationSuccess();
@@ -454,6 +461,7 @@ export default class TeamRelayPlugin extends Plugin {
 				8000,
 			);
 		} catch (error: unknown) {
+			if (!isCurrentTenant()) return;
 			const errorMessage =
 				error instanceof Error ? error.message : "Unknown error";
 			this.logError("startup endpoint validation threw:", errorMessage);
@@ -679,11 +687,8 @@ export default class TeamRelayPlugin extends Plugin {
 		this.vaultFileManager = this.app.fileManager;
 		this.fileHashRegistry = new FileHashCache(this.instanceAppId);
 
-		// TenantRegistry has to be constructed and validated before we can
-		// build AuthSession, since AuthSession wires itself up against
-		// whatever endpoints come out of that validation pass.
+		// AuthSession shares the registry with the background validation pass.
 		const endpointManager = new TenantRegistry(this.tenantEndpointSettings);
-		await this.verifyEndpointsAtStartup(endpointManager);
 
 		this.authSession = new AuthSession(
 			this.instanceAppId,
@@ -782,7 +787,7 @@ export default class TeamRelayPlugin extends Plugin {
 			);
 		}
 
-		// Wait for auth restoration before using auth state
+		// This only reads device-local sessions. Network renewal starts at layout ready.
 		await this.authSession.waitForRestore();
 
 		// Initialize multi-server share client manager
@@ -924,6 +929,7 @@ export default class TeamRelayPlugin extends Plugin {
 			this.clock,
 			healthUrlForServer(defaultServer),
 		);
+		this.serviceHealth.setSharedConnectionGate(relayOnPremSettings.servers.length <= 1);
 
 		this.transferQueue = new TransferQueue(
 			this.authSession,
@@ -997,6 +1003,7 @@ export default class TeamRelayPlugin extends Plugin {
 			this.register(
 				this.relayOnPremSettings.subscribe((settings) => {
 					const currentServers = settings.servers || [];
+					this.serviceHealth.setSharedConnectionGate(currentServers.length <= 1);
 					const diff = diffRelayOnPremServers(prevServers, currentServers);
 
 					for (const server of diff.added) {
@@ -1268,6 +1275,10 @@ export default class TeamRelayPlugin extends Plugin {
 			void this._viewRegistry.refreshViews("init");
 			this.startupDurationMs = moment.now() - start;
 
+			this.authSession.refreshRestoredSessions();
+			void this.verifyEndpointsAtStartup(endpointManager).catch((error: unknown) => {
+				this.logError("Could not record startup endpoint validation:", error);
+			});
 		});
 	}
 
@@ -2491,7 +2502,7 @@ export default class TeamRelayPlugin extends Plugin {
 		this.settingsPage?.teardown();
 		this.settingsPage = null as unknown as RelaySettingsPage;
 
-		this.authSession?.destroy();
+		this.authSession?.shutdown();
 		this.authSession = null as unknown as AuthSession;
 
 		this.transferQueue?.shutdown();

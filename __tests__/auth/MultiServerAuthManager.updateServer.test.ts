@@ -30,9 +30,10 @@ jest.mock("../../src/auth/RelayOnPremAuthStore", () => ({
 const mockGetControlPlaneUrl = jest.fn();
 const mockGetServerId = jest.fn();
 jest.mock("../../src/auth/RelayOnPremAuthProvider", () => ({
-	RelayOnPremAuthProvider: jest.fn().mockImplementation((config: { controlPlaneUrl: string; serverId: string }) => ({
+	RelayOnPremAuthProvider: jest.fn<(config: { controlPlaneUrl: string; serverId: string }) => object>().mockImplementation((config) => ({
 		getControlPlaneUrl: () => mockGetControlPlaneUrl(config),
 		getServerId: () => mockGetServerId(config),
+		dispose: () => undefined,
 	})),
 }));
 

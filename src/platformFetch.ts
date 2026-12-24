@@ -70,15 +70,19 @@ const RETRIES_EXHAUSTED = Symbol("retries-exhausted");
 async function requestWithRetry(
 	requestParams: RequestUrlParam,
 	method: string,
+	signal?: AbortSignal | null,
 ): Promise<RequestUrlResponse | typeof RETRIES_EXHAUSTED> {
 	const isIdempotentMethod = method === "GET" || method === "HEAD";
 	const maxRetries = isIdempotentMethod ? 2 : 0;
 
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		signal?.throwIfAborted();
 		try {
 			const result = await requestUrl(requestParams);
+			signal?.throwIfAborted();
 			if (result.status < 500 || attempt >= maxRetries) return result;
 		} catch (error: unknown) {
+			signal?.throwIfAborted();
 			const retryable = isRetryableFailure(error);
 
 			if (retryable && attempt < maxRetries) {
@@ -168,7 +172,19 @@ export const platformFetch = async (
 		throw: false,
 	};
 
-	const result = await requestWithRetry(requestParams, method);
+	const signal = config?.signal;
+	let removeAbortListener: (() => void) | undefined;
+	const work = requestWithRetry(requestParams, method, signal);
+	// Obsidian's requestUrl has no AbortSignal option. Stop waiting on abort
+	// and prevent an abandoned transport from starting any further retries.
+	const result = await (signal ? Promise.race([
+		work,
+		new Promise<never>((_, reject) => {
+			const abort = () => reject(signal.reason);
+			signal.addEventListener("abort", abort, { once: true });
+			removeAbortListener = () => signal.removeEventListener("abort", abort);
+		}),
+	]).finally(() => removeAbortListener?.()) : work);
 	if (result === RETRIES_EXHAUSTED) {
 		return new Response(JSON.stringify({ error: "Network request failed" }), {
 			status: 503,

@@ -135,10 +135,7 @@ export function isUserLoggedIn(authProvider: IAuthProvider): boolean {
  * Safe to call unconditionally (no `hadValidSession` branch needed) only
  * because `loginWithEmailAndPassword`'s try block is a single `await` — on
  * failure `this.user` was never mutated before the catch runs, so there's
- * no partial-mutation state to reconcile. Contrast
- * `RelayOnPremAuthProvider.loginWithPassword`, which
- * restores several fields individually because its step 1 can succeed and
- * mutate state before its step 2 fails.
+ * no partial-mutation state to reconcile.
  */
 export function resolveUserAfterFailedLogin<TUser>(
 	previousUser: TUser | undefined,

@@ -77,6 +77,7 @@ export class MultiServerAuthManager {
 		const provider = this.providers.get(serverId);
 		if (provider) {
 			this.log(`Removing server: ${serverId}`);
+			provider.dispose();
 			// Clear auth data for this server
 			this.authStore.evict(serverId);
 			this.providers.delete(serverId);
@@ -97,6 +98,7 @@ export class MultiServerAuthManager {
 		this.log(`Updating server: ${server.name} (${server.id})`);
 
 		const oldProvider = this.providers.get(server.id);
+		oldProvider?.dispose();
 		const oldUrl = oldProvider?.getControlPlaneUrl();
 		const newUrl = server.controlPlaneUrl.replace(/\/+$/, "");
 		if (oldUrl !== undefined && oldUrl !== newUrl) {
@@ -121,6 +123,11 @@ export class MultiServerAuthManager {
 		}
 		await Promise.all(promises);
 		this.log(`All ${promises.length} providers restored`);
+	}
+
+	dispose(): void {
+		for (const provider of this.providers.values()) provider.dispose();
+		this.providers.clear();
 	}
 
 	/**

@@ -1,9 +1,11 @@
 import { describe, test, expect, jest, beforeEach } from "@jest/globals";
-import { requestUrl } from "obsidian";
+import { requestUrl, type RequestUrlParam } from "obsidian";
 import ServiceHealthMonitor from "../src/ServiceHealthMonitor";
 import { MockClock } from "./mocks/MockClock";
 
-const mockRequestUrl = requestUrl as jest.Mock;
+const mockRequestUrl = requestUrl as unknown as jest.MockedFunction<
+	(params: RequestUrlParam) => Promise<{ status: number; json?: { status: string } }>
+>;
 
 describe("ServiceHealthMonitor (offline detection dead when url is empty)", () => {
 	let timeProvider: MockClock;
@@ -78,5 +80,26 @@ describe("ServiceHealthMonitor (offline detection dead when url is empty)", () =
 
 		expect(status.isOnline).toBe(true);
 		expect(onOnline).toHaveBeenCalledTimes(1);
+	});
+
+	test("a failed default server health check leaves other servers' connections alone", async () => {
+		const monitor = new ServiceHealthMonitor(timeProvider, "https://cp.example.com/v1/health", 1000);
+		const onOffline = jest.fn();
+		monitor.addStatusListener("offline", onOffline);
+		monitor.setSharedConnectionGate(false);
+		monitor.beginPolling();
+		mockRequestUrl
+			.mockRejectedValueOnce(new Error("network down"))
+			.mockResolvedValueOnce({ status: 503 })
+			.mockResolvedValueOnce({ status: 200, json: { status: "ok" } });
+
+		for (let i = 0; i < 3; i++) {
+			timeProvider.setTime(timeProvider.now() + 1000);
+			await Promise.resolve();
+		}
+		expect(mockRequestUrl).toHaveBeenCalledTimes(3);
+		expect(monitor.isOnline).toBe(true);
+		expect(onOffline).not.toHaveBeenCalled();
+		expect(monitor.lastReport).toEqual({ status: "ok" });
 	});
 });
