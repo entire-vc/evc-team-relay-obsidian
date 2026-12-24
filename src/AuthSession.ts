@@ -64,6 +64,9 @@ export class AuthSession extends Notifier<AuthSession> {
 					relayOnPremSettings.servers,
 					(serverId) => this.handleSessionExpired(serverId),
 					(serverId) => {
+						if (serverId === this.activeServerId && this.authProvider) {
+							this.currentUser = getCurrentUserFromProvider(this.authProvider);
+						}
 						for (const listener of this.refreshListeners) listener(serverId);
 					},
 				);
@@ -114,12 +117,19 @@ export class AuthSession extends Notifier<AuthSession> {
 	}
 
 	/**
-	 * Wait for auth restoration to complete.
+	 * Wait for device-local auth restoration to complete.
 	 * Must be called before using auth state after plugin load.
 	 */
 	async waitForRestore(): Promise<void> {
 		if (this._restorePromise) {
 			await this._restorePromise;
+		}
+	}
+
+	/** Renew restored sessions independently once the plugin can handle auth events. */
+	refreshRestoredSessions(): void {
+		for (const provider of this.multiServerAuthManager?.getAllProviders().values() ?? []) {
+			void provider.getValidToken();
 		}
 	}
 
@@ -607,7 +617,10 @@ export class AuthSession extends Notifier<AuthSession> {
 	shutdown() {
 		this.currentUser = undefined;
 		this.settingsOpener = null as unknown as () => Promise<void>;
+		this.multiServerAuthManager?.dispose();
 		this.multiServerAuthManager = undefined;
+		this.authProvider = undefined;
+		this.refreshListeners.clear();
 		super.destroy();
 	}
 }

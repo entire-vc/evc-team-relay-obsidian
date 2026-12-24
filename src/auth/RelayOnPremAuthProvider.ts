@@ -8,6 +8,7 @@
 
 import { platformFetch } from "../platformFetch";
 import { namedLogger } from "../logging";
+import { RelayHttpError } from "../relayRequestErrors";
 import type { IAuthProvider, AuthUser, AuthResponse } from "./IAuthProvider";
 import { getAuthStore, type RelayOnPremAuthStore } from "./RelayOnPremAuthStore";
 
@@ -55,6 +56,10 @@ export interface RelayOnPremAuthConfig {
 	onTokenRefreshed?: () => void;
 }
 
+const REFRESH_TIMEOUT_MS = 5000;
+const INITIAL_REFRESH_BACKOFF_MS = 1000;
+const MAX_REFRESH_BACKOFF_MS = 60_000;
+
 export class RelayOnPremAuthProvider implements IAuthProvider {
 	private log = namedLogger("[RelayOnPremAuth]");
 	private user?: AuthUser;
@@ -65,7 +70,9 @@ export class RelayOnPremAuthProvider implements IAuthProvider {
 	private serverId: string;
 	private restorePromise?: Promise<void>;
 	private normalizedUrl: string;
-	private refreshInProgress?: Promise<void>;
+	private refreshInProgress?: { promise: Promise<AuthResponse>; controller: AbortController };
+	private refreshFailure?: { error: unknown; delay: number; retryAt: number };
+	private disposed = false;
 	private _restored = false;
 
 	constructor(private config: RelayOnPremAuthConfig) {
@@ -103,63 +110,30 @@ export class RelayOnPremAuthProvider implements IAuthProvider {
 		return this.normalizedUrl;
 	}
 
-	/**
-	 * Restore authentication from local storage if available.
-	 * If the token is expired but we have a refresh token, attempt to refresh.
-	 * IMPORTANT: Never clear auth on refresh failure — keep refresh token for retry.
-	 */
+	/** Restore only the device-local session. Network renewal runs separately. */
 	private async restoreAuth(): Promise<void> {
 		try {
-			this.log(`restoreAuth: serverId=${this.serverId}, appId=${this.config.appId}`);
-
 			const authData = this.authStore.load(this.serverId);
-			this.log(`restoreAuth: authData exists=${!!authData}`);
-
-			if (!authData) {
-				this.log(`restoreAuth: no stored auth data found`);
-				return;
-			}
-
-			this.log(`restoreAuth: user=${authData.user?.email}, expiresAt=${authData.expiresAt}, now=${Date.now()}, hasRefreshToken=${!!authData.refreshToken}`);
+			if (!authData) return;
 
 			this.user = authData.user;
 			this.token = authData.token;
 			this.tokenExpiresAt = authData.expiresAt;
 			this.storedRefreshToken = authData.refreshToken;
-
-			// Check if token is still valid
-			if (this.isTokenValid()) {
-				this.log(`restoreAuth: token is valid, restored auth for ${this.user?.email} on server ${this.serverId}`);
-				return;
-			}
-
-			this.log(`restoreAuth: token expired for server ${this.serverId}`);
-
-			// Token expired - try to refresh if we have a refresh token
-			if (this.storedRefreshToken) {
-				this.log(`restoreAuth: attempting token refresh...`);
-				try {
-					await this.refreshToken();
-					this.log(`restoreAuth: token refresh successful for ${this.user?.email}`);
-					return;
-				} catch (e: unknown) {
-					this.log(`restoreAuth: token refresh failed: ${e instanceof Error ? e.message : String(e)}`);
-					// Keep user and refresh token — will retry on next getToken() call.
-					// Do NOT clear auth here. The user is still "logged in" with a
-					// valid refresh token, just the access token needs refreshing.
-					this.log(`restoreAuth: keeping auth state for later refresh retry`);
-				}
-			} else {
-				// No refresh token at all — truly expired session, clear auth
-				this.log(`restoreAuth: no refresh token, clearing auth`);
-				this.authStore.evict(this.serverId);
-				this.user = undefined;
-				this.token = undefined;
-				this.tokenExpiresAt = 0;
+			if (!this.isTokenValid() && !this.storedRefreshToken) {
+				this.clearAuth();
 			}
 		} finally {
 			this._restored = true;
 		}
+	}
+
+	private clearAuth(): void {
+		this.user = undefined;
+		this.token = undefined;
+		this.tokenExpiresAt = 0;
+		this.storedRefreshToken = undefined;
+		this.authStore.evict(this.serverId);
 	}
 
 	/**
@@ -194,71 +168,33 @@ export class RelayOnPremAuthProvider implements IAuthProvider {
 	}
 
 	getToken(): string | undefined {
-		// If token expired but we have refresh token, trigger async refresh.
-		// Return the expired token for now — the caller should handle 401 gracefully.
-		if (this.token && !this.isTokenValid() && this.storedRefreshToken && !this.refreshInProgress) {
-			this.log("getToken: access token expired, triggering background refresh");
-			void this.ensureTokenRefreshed();
-		}
 		return this.token;
 	}
 
-	/**
-	 * Get a valid token, refreshing if needed. Awaitable version of getToken().
-	 */
+	/** Get a usable access token without sending expired credentials. */
 	async getValidToken(): Promise<string | undefined> {
-		if (this.token && this.isTokenValid()) {
-			return this.token;
-		}
+		if (this.disposed) return undefined;
+		if (this.isTokenValid()) return this.token;
 		if (this.storedRefreshToken) {
 			try {
-				await this.ensureTokenRefreshed();
-				return this.token;
-			} catch {
-				return this.token; // Return expired token as fallback
-			}
-		}
-		return this.token;
-	}
-
-	/**
-	 * Ensure token is refreshed. Deduplicates concurrent refresh calls.
-	 * Retries up to 3 times with backoff for transient network failures.
-	 */
-	private async ensureTokenRefreshed(): Promise<void> {
-		if (!this.refreshInProgress) {
-			this.refreshInProgress = this.refreshTokenWithRetry()
-				.finally(() => { this.refreshInProgress = undefined; });
-		}
-		try {
-			await this.refreshInProgress;
-		} catch {
-			// Refresh failed but don't propagate — caller handles stale token
-		}
-	}
-
-	private async refreshTokenWithRetry(): Promise<void> {
-		const delays = [0, 1000, 3000]; // immediate, 1s, 3s
-		for (let attempt = 0; attempt < delays.length; attempt++) {
-			if (attempt > 0) {
-				this.log(`Token refresh retry ${attempt}/${delays.length - 1} after ${delays[attempt]}ms`);
-				await new Promise(r => window.setTimeout(r, delays[attempt]));
-			}
-			try {
 				await this.refreshToken();
-				return;
-			} catch (error: unknown) {
-				const statusCode = (error as { statusCode?: number })?.statusCode;
-				// Don't retry auth errors (401/403) — token is truly invalid
-				if (statusCode === 401 || statusCode === 403) {
-					throw error;
-				}
-				if (attempt === delays.length - 1) {
-					throw error;
-				}
-				this.log(`Token refresh attempt ${attempt + 1} failed:`, error);
+			} catch {
+				// A temporary failure leaves the local session available for retry.
 			}
 		}
+		// During the proactive renewal window the old access token can still be valid.
+		return !this.disposed && Date.now() < this.tokenExpiresAt ? this.token : undefined;
+	}
+
+	private cancelRefresh(): void {
+		this.refreshInProgress?.controller.abort();
+		this.refreshInProgress = undefined;
+		this.refreshFailure = undefined;
+	}
+
+	dispose(): void {
+		this.disposed = true;
+		this.cancelRefresh();
 	}
 
 	/**
@@ -276,124 +212,42 @@ export class RelayOnPremAuthProvider implements IAuthProvider {
 	}
 
 	async loginWithPassword(email: string, password: string): Promise<AuthResponse> {
-		this.log(`Logging in as ${email} to server ${this.serverId}`);
-
-		// Snapshot the full pre-existing session state BEFORE attempting this
-		// login — not just whether one exists. A failed re-login (e.g. a
-		// typo'd password re-entered while already logged in, for whatever
-		// reason) must not clear a session that was working fine. A boolean
-		// alone isn't enough: step 1 below mutates this.token/
-		// storedRefreshToken/tokenExpiresAt as soon as the login call
-		// succeeds, BEFORE step 2 (fetching user info) can still fail — so
-		// on that partial-failure path the catch must restore the exact
-		// prior values, not just skip clearing, or the old user identity
-		// ends up paired with a new (different-identity) token (//).
-		const hadValidSession = this.isLoggedIn();
-		const previousUser = this.user;
-		const previousToken = this.token;
-		const previousTokenExpiresAt = this.tokenExpiresAt;
-		const previousRefreshToken = this.storedRefreshToken;
-
-		const loginRequest: LoginRequest = {
-			email,
-			password,
-		};
-
-		try {
-			// Step 1: Login and get access token
-			const loginResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/login`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(loginRequest),
-			});
-
-			if (!loginResponse.ok) {
-				const errorText = await loginResponse.text();
-				throw new Error(`Login failed: ${loginResponse.status} - ${errorText}`);
-			}
-
-			const loginData = await loginResponse.json() as LoginResponse;
-			this.token = loginData.access_token;
-			this.storedRefreshToken = loginData.refresh_token;
-
-			// Decode token to get expiration, or use expires_in from response
-			const tokenPayload = this.decodeToken(this.token);
-			if (tokenPayload.exp) {
-				this.tokenExpiresAt = tokenPayload.exp * 1000; // Convert to milliseconds
-			} else if (loginData.expires_in) {
-				this.tokenExpiresAt = Date.now() + loginData.expires_in * 1000;
-			} else {
-				// Default to 1 hour
-				this.tokenExpiresAt = Date.now() + 3600 * 1000;
-			}
-
-			// Step 2: Get user information
-			const meResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/me`, {
-				method: "GET",
-				headers: {
-					Authorization: `Bearer ${this.token}`,
-				},
-			});
-
-			if (!meResponse.ok) {
-				throw new Error(`Failed to fetch user info: ${meResponse.status}`);
-			}
-
-			const userData = await meResponse.json() as MeResponse;
-
-			this.user = {
-				id: userData.id,
-				email: userData.email,
-				name: userData.name || userData.email,
-			};
-
-			// Persist auth to local storage
-			this.persistAuth();
-
-			this.log(`Successfully logged in as ${this.user.email} to server ${this.serverId}`);
-
-			return {
-				user: this.user,
-				token: {
-					token: this.token,
-					expiresAt: this.tokenExpiresAt,
-				},
-			};
-		} catch (error: unknown) {
-			this.log("Login error:", error);
-			if (hadValidSession) {
-				// Restore exactly what was there before this attempt — step 1
-				// may have already mutated token/refreshToken/expiry.
-				this.user = previousUser;
-				this.token = previousToken;
-				this.tokenExpiresAt = previousTokenExpiresAt;
-				this.storedRefreshToken = previousRefreshToken;
-			} else {
-				this.user = undefined;
-				this.token = undefined;
-				this.tokenExpiresAt = 0;
-				this.authStore.evict(this.serverId);
-			}
-			throw error;
+		const loginRequest: LoginRequest = { email, password };
+		const loginResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/login`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(loginRequest),
+		});
+		if (!loginResponse.ok) {
+			throw new Error(`Login failed: ${loginResponse.status} - ${await loginResponse.text()}`);
 		}
+		const loginData = await loginResponse.json() as LoginResponse;
+		const token = loginData.access_token;
+		const expiration = this.decodeToken(token).exp;
+		const expiresAt = expiration ? expiration * 1000 : Date.now() + (loginData.expires_in || 3600) * 1000;
+
+		const meResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/me`, {
+			method: "GET",
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		if (!meResponse.ok) throw new Error(`Failed to fetch user info: ${meResponse.status}`);
+		const data = await meResponse.json() as MeResponse;
+		const user = { id: data.id, email: data.email, name: data.name || data.email };
+		this.applyLogin({ user, token: { token, expiresAt }, refreshToken: loginData.refresh_token });
+		return { user, token: { token, expiresAt } };
+	}
+
+	private applyLogin(authResponse: AuthResponse): void {
+		if (this.disposed) throw new Error("Auth provider is no longer active");
+		this.cancelRefresh();
+		this.user = authResponse.user;
+		this.token = authResponse.token.token;
+		this.tokenExpiresAt = authResponse.token.expiresAt;
+		this.storedRefreshToken = authResponse.refreshToken;
+		this.persistAuth();
 	}
 
 	async loginWithOAuth2(provider: string, signal?: AbortSignal): Promise<AuthResponse> {
-		// Same reasoning as loginWithPassword above: don't clear a
-		// pre-existing valid session just because a re-authentication
-		// attempt (e.g. re-triggering OAuth for some other reason, or the
-		// user cancelling/failing the browser flow) didn't succeed. Snapshot
-		// BEFORE the dynamic import/await below yields a turn of the event
-		// loop — a concurrent background token refresh or a second login
-		// call could otherwise mutate state between snapshot and use.
-		const hadValidSession = this.isLoggedIn();
-		const previousUser = this.user;
-		const previousToken = this.token;
-		const previousTokenExpiresAt = this.tokenExpiresAt;
-		const previousRefreshToken = this.storedRefreshToken;
-
 		// Import dynamically to avoid circular dependencies
 		const { OAuthHandler } = await import("./OAuthHandler");
 
@@ -412,193 +266,119 @@ export class RelayOnPremAuthProvider implements IAuthProvider {
 				}
 			}, signal);
 
-			// Store auth data
-			this.user = authResponse.user;
-			this.token = authResponse.token.token;
-			this.tokenExpiresAt = authResponse.token.expiresAt;
-			this.storedRefreshToken = authResponse.refreshToken;
-
-			// Persist auth
-			this.persistAuth();
-
-			this.log(`OAuth2 login successful for ${this.user.email}`);
-
+			this.applyLogin(authResponse);
+			this.log(`OAuth2 login successful for ${this.user?.email}`);
 			return authResponse;
-		} catch (error: unknown) {
-			this.log("OAuth2 login error:", error);
-			if (hadValidSession) {
-				this.user = previousUser;
-				this.token = previousToken;
-				this.tokenExpiresAt = previousTokenExpiresAt;
-				this.storedRefreshToken = previousRefreshToken;
-			} else {
-				this.user = undefined;
-				this.token = undefined;
-				this.tokenExpiresAt = 0;
-				this.storedRefreshToken = undefined;
-				this.authStore.evict(this.serverId);
-			}
-			throw error;
 		} finally {
 			oauthHandler.destroy();
 		}
 	}
 
-	async refreshToken(): Promise<AuthResponse> {
-		if (!this.token || !this.user) {
-			throw new Error("No active session to refresh");
+	refreshToken(): Promise<AuthResponse> {
+		if (this.refreshInProgress) return this.refreshInProgress.promise;
+		if (this.disposed || !this.token || !this.user) {
+			return Promise.reject(new Error("No active session to refresh"));
+		}
+		if (this.refreshFailure && Date.now() < this.refreshFailure.retryAt) {
+			return Promise.reject(this.refreshFailure.error);
 		}
 
-		this.log(`Refreshing token for server ${this.serverId}...`);
+		const controller = new AbortController();
+		const timerWindow = activeWindow;
+		const timeout = timerWindow.setTimeout(() => {
+			controller.abort(new DOMException("Token refresh timed out", "TimeoutError"));
+		}, REFRESH_TIMEOUT_MS);
+		const { token, user } = this;
+		const promise = Promise.resolve()
+			.then(() => this.performRefresh(token, user, controller))
+			.finally(() => {
+				timerWindow.clearTimeout(timeout);
+				if (this.refreshInProgress?.controller === controller) this.refreshInProgress = undefined;
+			});
+		this.refreshInProgress = { promise, controller };
+		return promise;
+	}
 
+	private async performRefresh(token: string, user: AuthUser, controller: AbortController): Promise<AuthResponse> {
+		const { signal } = controller;
+		const refreshToken = this.storedRefreshToken;
 		try {
-			// If we have a refresh token, use the refresh endpoint
-			if (this.storedRefreshToken) {
-				this.log("Using refresh token to get new access token");
-
-				const refreshResponse = await platformFetch(
-					`${this.normalizedUrl}/v1/auth/refresh`,
-					{
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-						},
-						body: JSON.stringify({
-							refresh_token: this.storedRefreshToken,
-						}),
-					},
-				);
-
-				if (!refreshResponse.ok) {
-					const err = new Error(`Token refresh failed: ${refreshResponse.status}`) as Error & { statusCode?: number };
-					err.statusCode = refreshResponse.status;
-					throw err;
-				}
-
-				const refreshData = await refreshResponse.json() as RefreshTokenResponse;
-
-				// Update tokens
-				this.token = refreshData.access_token;
-				this.storedRefreshToken = refreshData.refresh_token;
-				this.tokenExpiresAt = Date.now() + refreshData.expires_in * 1000;
-
-				// Fetch updated user info
-				const meResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/me`, {
-					method: "GET",
-					headers: {
-						Authorization: `Bearer ${this.token}`,
-					},
+			signal.throwIfAborted();
+			if (refreshToken) {
+				const response = await platformFetch(`${this.normalizedUrl}/v1/auth/refresh`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ refresh_token: refreshToken }),
+					signal,
 				});
+				if (!response.ok) throw new RelayHttpError(response.status, `Token refresh failed: ${response.status}`);
 
-				if (meResponse.ok) {
-					const userData = await meResponse.json() as MeResponse;
-					this.user = {
-						id: userData.id,
-						email: userData.email,
-						name: userData.name || userData.email,
-					};
-				}
-
-				// Persist refreshed auth
+				const data = await response.json() as RefreshTokenResponse;
+				signal.throwIfAborted();
+				token = data.access_token;
+				this.token = token;
+				this.storedRefreshToken = data.refresh_token;
+				this.tokenExpiresAt = Date.now() + data.expires_in * 1000;
+				// The server may have invalidated the old refresh token already.
+				// Save its replacement before the independent profile request.
 				this.persistAuth();
+			}
 
-				this.log("Token refreshed successfully with refresh token");
-				this.config.onTokenRefreshed?.();
-
-				return {
-					user: this.user,
-					token: {
-						token: this.token,
-						expiresAt: this.tokenExpiresAt,
-					},
-				};
-			} else {
-				// Legacy mode: just verify the current token is still valid
-				this.log("No refresh token available, verifying current token");
-
-				const meResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/me`, {
-					method: "GET",
-					headers: {
-						Authorization: `Bearer ${this.token}`,
-					},
-				});
-
-				if (!meResponse.ok) {
-					throw new Error(`Token verification failed: ${meResponse.status}`);
-				}
-
-				const userData = await meResponse.json() as MeResponse;
-
-				this.user = {
-					id: userData.id,
-					email: userData.email,
-					name: userData.name || userData.email,
-				};
-
-				// Persist refreshed auth
+			const meResponse = await platformFetch(`${this.normalizedUrl}/v1/auth/me`, {
+				method: "GET",
+				headers: { Authorization: `Bearer ${token}` },
+				signal,
+			});
+			signal.throwIfAborted();
+			if (meResponse.ok) {
+				const data = await meResponse.json() as MeResponse;
+				signal.throwIfAborted();
+				user = { id: data.id, email: data.email, name: data.name || data.email };
+				this.user = user;
 				this.persistAuth();
-
-				this.log("Token verified successfully");
-				this.config.onTokenRefreshed?.();
-
-				return {
-					user: this.user,
-					token: {
-						token: this.token,
-						expiresAt: this.tokenExpiresAt,
-					},
-				};
+			} else if (!refreshToken || meResponse.status >= 500) {
+				throw new RelayHttpError(meResponse.status, `Token verification failed: ${meResponse.status}`);
 			}
 		} catch (error: unknown) {
-			this.log("Token refresh error:", error);
-			// Only clear auth if the refresh token itself is invalid (401/403).
-			// For network errors or server issues, keep auth for retry.
-			const statusCode = (error as { statusCode?: number })?.statusCode;
-			const isAuthError = statusCode === 401 || statusCode === 403;
-			if (isAuthError) {
-				this.log("Refresh token rejected by server, clearing auth");
-				this.user = undefined;
-				this.token = undefined;
-				this.tokenExpiresAt = 0;
-				this.storedRefreshToken = undefined;
-				this.authStore.evict(this.serverId);
-				// this class's own state is now cleared, but the owner
-				// (AuthSession) has a separate `user` field that only this
-				// callback can reach — without it, AuthSession keeps reporting
-				// loggedIn=true forever while every request silently 401s.
+			// A login, logout or provider replacement superseded this attempt.
+			if (this.refreshInProgress?.controller !== controller) {
+				throw error;
+			}
+			if (error instanceof RelayHttpError && (error.status === 401 || error.status === 403)) {
+				this.clearAuth();
+				this.refreshFailure = undefined;
 				this.config.onSessionExpired?.();
 			} else {
-				this.log("Refresh failed (network/server error), keeping auth for retry");
+				const previousDelay = this.refreshFailure?.delay ?? INITIAL_REFRESH_BACKOFF_MS / 2;
+				const delay = Math.min(previousDelay * 2, MAX_REFRESH_BACKOFF_MS);
+				this.refreshFailure = { error, delay, retryAt: Date.now() + delay };
+				const details = error instanceof RelayHttpError ? `HTTP ${error.status}` : error;
+				this.log(`Refresh failed for server ${this.serverId}; retry available in ${delay}ms`, details);
 			}
 			throw error;
 		}
+
+		this.refreshFailure = undefined;
+		this.config.onTokenRefreshed?.();
+		return { user, token: { token, expiresAt: this.tokenExpiresAt } };
 	}
 
 	async logout(): Promise<void> {
 		this.log(`Logging out from server ${this.serverId}...`);
+		const token = this.token;
+		this.cancelRefresh();
+		this.clearAuth();
 
-		if (this.token) {
+		if (token) {
 			try {
-				// Call logout endpoint
 				await platformFetch(`${this.normalizedUrl}/v1/auth/logout`, {
 					method: "POST",
-					headers: {
-						Authorization: `Bearer ${this.token}`,
-					},
+					headers: { Authorization: `Bearer ${token}` },
 				});
 			} catch (error: unknown) {
 				this.log("Logout error:", error);
-				// Continue with local logout even if remote logout fails
 			}
 		}
-
-		this.user = undefined;
-		this.token = undefined;
-		this.tokenExpiresAt = 0;
-		this.storedRefreshToken = undefined;
-		this.authStore.evict(this.serverId);
-
-		this.log("Logged out successfully");
 	}
 
 	isTokenValid(): boolean {

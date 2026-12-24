@@ -653,7 +653,7 @@ describe("RelayOnPremAuthProvider", () => {
 			expect(provider.getToken()).toBe("stored_token");
 		});
 
-		test("P24: Restore with expired token + refresh", async () => {
+		test("P24: Restore an expired session locally, then renew on demand", async () => {
 			const expiredAt = Date.now() - 1000; // Expired 1 second ago
 			mockStorage.set(
 				`evc-team-relay_onprem_auth_${APP_ID}_${SERVER_ID}`,
@@ -690,6 +690,8 @@ describe("RelayOnPremAuthProvider", () => {
 			await provider.waitForRestore();
 
 			expect(provider.isLoggedIn()).toBe(true);
+			expect(mockFetch).not.toHaveBeenCalled();
+			expect(await provider.getValidToken()).toBe("new_token");
 			expect(provider.getToken()).toBe("new_token");
 		});
 

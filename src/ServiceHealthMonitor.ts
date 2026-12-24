@@ -56,6 +56,7 @@ class ServiceHealthMonitor {
 	private readonly pollIntervalMs: number;
 	private listeners = new StatusListeners();
 	private pollTimerId?: number;
+	private sharedConnectionGate = true;
 	lastReport?: ServiceHealthReport;
 	isOnline = true;
 
@@ -92,6 +93,15 @@ class ServiceHealthMonitor {
 		}
 	}
 
+	/** The default server's report only describes the whole service in a single-server vault. */
+	public setSharedConnectionGate(enabled: boolean): void {
+		this.sharedConnectionGate = enabled;
+		if (!enabled && !this.isOnline) {
+			this.isOnline = true;
+			this.listeners.emit("online", this.lastReport);
+		}
+	}
+
 	public stopPolling() {
 		if (this.pollTimerId) {
 			window.clearInterval(this.pollTimerId);
@@ -106,18 +116,20 @@ class ServiceHealthMonitor {
 	}
 
 	private async poll(): Promise<void> {
-		if (!this.healthUrl) {
+		const url = this.healthUrl;
+		if (!url) {
 			return; // No health URL configured, assume online
 		}
 
 		let response;
 		try {
 			response = await requestUrl({
-				url: this.healthUrl,
+				url,
 				method: "GET",
 				headers: { "Relay-Version": GIT_TAG },
 			});
 		} catch (error: unknown) {
+			if (url !== this.healthUrl || !this.sharedConnectionGate) return;
 			if (error instanceof Error && error.message.includes("ERR_NETWORK_CHANGED")) {
 				// This doesn't necessarily imply a disconnect,
 				// We should immediately try again to get a name resolution error.
@@ -129,6 +141,7 @@ class ServiceHealthMonitor {
 			return;
 		}
 
+		if (url !== this.healthUrl) return;
 		if (response.status === 200) {
 			const responseJson = response.json as ServiceHealthReport | undefined;
 			if (responseJson?.status) {
@@ -139,7 +152,7 @@ class ServiceHealthMonitor {
 				this.isOnline = true;
 				this.listeners.emit("online", this.lastReport);
 			}
-		} else if (this.isOnline) {
+		} else if (this.sharedConnectionGate && this.isOnline) {
 			this.isOnline = false;
 			this.listeners.emit("offline", this.lastReport);
 		}
